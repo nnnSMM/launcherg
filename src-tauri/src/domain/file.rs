@@ -2,6 +2,7 @@ pub struct File {}
 pub struct LnkMetadata {
     pub path: String,
     pub icon: String,
+    pub icon_index: i32,
 }
 
 use std::{
@@ -22,10 +23,17 @@ use walkdir::WalkDir;
 use windows::{
     core::{ComInterface, PCWSTR},
     Win32::{
+        Graphics::Gdi::{
+            CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, SelectObject,
+            BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HDC,
+        },
         Storage::FileSystem::WIN32_FIND_DATAW,
         System::Com::{CoCreateInstance, CoInitialize, CoUninitialize, CLSCTX_INPROC_SERVER},
         System::Com::{IPersistFile, STGM_READ},
         UI::Shell::{IShellLinkW, ShellLink},
+        UI::WindowsAndMessaging::{
+            DestroyIcon, ExtractIconExW, GetIconInfo, HICON, ICONINFO,
+        },
     },
 };
 
@@ -197,8 +205,6 @@ pub fn get_lnk_metadatas(lnk_file_paths: Vec<&str>) -> anyhow::Result<HashMap<&s
         CoInitialize(None)?;
 
         let mut target_path_vec: Vec<u16> = vec![0; 261];
-        let target_path_slice =
-            std::slice::from_raw_parts_mut(target_path_vec.as_mut_ptr(), target_path_vec.len());
 
         for file_path in lnk_file_paths {
             if file_path.to_lowercase().ends_with("lnk") {
@@ -211,16 +217,35 @@ pub fn get_lnk_metadatas(lnk_file_paths: Vec<&str>) -> anyhow::Result<HashMap<&s
                     STGM_READ,
                 )?;
 
+                target_path_vec.fill(0);
+                let target_path_slice = std::slice::from_raw_parts_mut(
+                    target_path_vec.as_mut_ptr(),
+                    target_path_vec.len(),
+                );
                 shell_link.GetPath(target_path_slice, &mut WIN32_FIND_DATAW::default(), 0)?;
                 let path = PCWSTR::from_raw(target_path_vec.as_mut_ptr())
                     .to_string()?
                     .clone();
-                shell_link.GetIconLocation(target_path_slice, &mut 0)?;
+
+                target_path_vec.fill(0);
+                let target_path_slice = std::slice::from_raw_parts_mut(
+                    target_path_vec.as_mut_ptr(),
+                    target_path_vec.len(),
+                );
+                let mut icon_index: i32 = 0;
+                shell_link.GetIconLocation(target_path_slice, &mut icon_index)?;
                 let icon = PCWSTR::from_raw(target_path_vec.as_mut_ptr())
                     .to_string()?
                     .clone();
 
-                metadatas.insert(file_path, LnkMetadata { path, icon });
+                metadatas.insert(
+                    file_path,
+                    LnkMetadata {
+                        path,
+                        icon,
+                        icon_index,
+                    },
+                );
             } else if file_path.to_lowercase().ends_with("url") {
                 let icon_file = get_url_file_icon_path(file_path)?;
 
@@ -229,6 +254,7 @@ pub fn get_lnk_metadatas(lnk_file_paths: Vec<&str>) -> anyhow::Result<HashMap<&s
                     LnkMetadata {
                         path: file_path.to_string(),
                         icon: icon_file.unwrap_or_default(),
+                        icon_index: 0,
                     },
                 );
             } else {
@@ -370,15 +396,12 @@ pub fn save_icon_to_png(
     let save_png_path = get_icon_path(handle, collection_element_id);
 
     let is_ico = file_path.to_lowercase().ends_with("ico");
-    let is_exe = file_path.to_lowercase().ends_with("exe");
 
     if is_ico {
         return save_ico_to_png(file_path, &save_png_path);
     }
-    if is_exe {
-        return save_exe_file_png(handle, file_path, &save_png_path);
-    }
-    return save_default_icon(&save_png_path);
+
+    save_icon_with_index_to_png(file_path, 0, &save_png_path)
 }
 
 pub fn save_default_icon(save_png_path: &str) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
@@ -445,33 +468,148 @@ pub fn save_ico_to_png_sync(file_path: &str, save_png_path: &str) -> anyhow::Res
     }
 }
 
-pub fn save_exe_file_png(
-    handle: &Arc<AppHandle>,
+// RAII helpers to ensure handles are released
+struct AutoHBitmap(windows::Win32::Graphics::Gdi::HBITMAP);
+impl Drop for AutoHBitmap {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe { DeleteObject(self.0) };
+        }
+    }
+}
+struct AutoDC(HDC);
+impl Drop for AutoDC {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe { DeleteDC(self.0) };
+        }
+    }
+}
+struct AutoHIcon(HICON);
+impl Drop for AutoHIcon {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe { DestroyIcon(self.0) };
+        }
+    }
+}
+
+unsafe fn hicon_to_rgba_image(hicon: HICON) -> anyhow::Result<image::RgbaImage> {
+    let mut icon_info = ICONINFO::default();
+    if GetIconInfo(hicon, &mut icon_info).as_bool() == false {
+        return Err(anyhow::anyhow!("GetIconInfo failed"));
+    }
+
+    let _hbm_color_guard = AutoHBitmap(icon_info.hbmColor);
+    let _hbm_mask_guard = AutoHBitmap(icon_info.hbmMask);
+
+    let mut bmp = BITMAP::default();
+    let bmp_size = std::mem::size_of::<BITMAP>() as i32;
+    if GetObjectW(
+        icon_info.hbmColor,
+        bmp_size,
+        Some(&mut bmp as *mut _ as _),
+    ) == 0
+    {
+        return Err(anyhow::anyhow!("GetObjectW for hbmColor failed"));
+    }
+
+    let width = bmp.bmWidth as u32;
+    let height = bmp.bmHeight as u32;
+
+    let mut bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: bmp.bmWidth,
+            biHeight: -bmp.bmHeight, // request top-down bitmap
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: 0, // BI_RGB
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let dc = CreateCompatibleDC(None);
+    if dc.is_invalid() {
+        return Err(anyhow::anyhow!("CreateCompatibleDC failed"));
+    }
+    let _dc_guard = AutoDC(dc);
+
+    let mut buffer: Vec<u8> = vec![0; (width * height * 4) as usize];
+    if GetDIBits(
+        dc,
+        icon_info.hbmColor,
+        0,
+        height,
+        Some(buffer.as_mut_ptr() as _),
+        &mut bi,
+        DIB_RGB_COLORS,
+    ) == 0
+    {
+        return Err(anyhow::anyhow!("GetDIBits for color failed"));
+    }
+
+    // BGRA to RGBA
+    for chunk in buffer.chunks_exact_mut(4) {
+        chunk.swap(0, 2);
+    }
+
+    image::RgbaImage::from_raw(width, height, buffer)
+        .ok_or_else(|| anyhow::anyhow!("Failed to create RgbaImage from raw buffer"))
+}
+
+pub fn save_icon_with_index_to_png_sync(
     file_path: &str,
+    index: i32,
+    save_png_path: &str,
+) -> anyhow::Result<()> {
+    let wide_path = file_path.to_wide_null_terminated();
+    let mut large_icon = HICON::default();
+
+    let count = unsafe { ExtractIconExW(PCWSTR(wide_path.as_ptr()), -1, None, None, 0) };
+    if count == 0 {
+        return Err(anyhow::anyhow!("No icons found in file {}", file_path));
+    }
+
+    if unsafe {
+        ExtractIconExW(
+            PCWSTR(wide_path.as_ptr()),
+            index,
+            Some(&mut large_icon),
+            None,
+            1,
+        )
+    } == 0
+    {
+        // 0 is returned if it fails, but it's not a reliable error indicator.
+        // A valid HICON can be 0. We check if the handle is null instead.
+        if large_icon.is_invalid() {
+            return Err(anyhow::anyhow!("ExtractIconExW failed to get a valid icon handle."));
+        }
+    }
+
+    let _icon_guard = AutoHIcon(large_icon);
+
+    let image = unsafe { hicon_to_rgba_image(large_icon)? };
+    image.save(save_png_path)?;
+
+    Ok(())
+}
+
+pub fn save_icon_with_index_to_png(
+    file_path: &str,
+    index: i32,
     save_png_path: &str,
 ) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
-    let save_png_path_cloned = save_png_path.to_string();
-    let (mut rx, _) = handle
-        .shell()
-        .sidecar("extract-icon")?
-        .args(vec!["48", file_path, save_png_path])
-        .spawn()?;
-
-    let handle: JoinHandle<anyhow::Result<()>> = tauri::async_runtime::spawn(async move {
-        while let Some(event) = rx.recv().await {
-            if let CommandEvent::Stdout(_) = event {
-                return save_default_icon(&save_png_path_cloned)?.await?;
-            }
-            if let CommandEvent::Stderr(_) = event {
-                return save_default_icon(&save_png_path_cloned)?.await?;
-            }
-            if let CommandEvent::Terminated(_) = event {
-                return Ok(());
-            }
+    let p = file_path.to_string();
+    let save_p = save_png_path.to_string();
+    let handle = tauri::async_runtime::spawn(async move {
+        match save_icon_with_index_to_png_sync(&p, index, &save_p) {
+            Err(_) => save_default_icon(&save_p)?.await?,
+            _ => Ok(()),
         }
-        Err(anyhow::anyhow!("extract-icon is not terminated"))
     });
-
     Ok(handle)
 }
 

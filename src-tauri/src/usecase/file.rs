@@ -17,7 +17,8 @@ use crate::{
         explorer::file::FileExplorer,
         file::{
             get_file_paths_by_exts, get_lnk_metadatas, get_most_probable_game_candidate,
-            get_play_history_path, normalize, save_icon_to_png, start_process,
+            get_play_history_path, normalize, save_icon_to_png, save_icon_with_index_to_png,
+            save_ico_to_png, start_process,
         },
         Id,
     },
@@ -280,12 +281,23 @@ impl<R: ExplorersExt> FileUseCase<R> {
             let install_at;
             // icon
             if let Some(metadata) = lnk_metadatas.get(lnk_path.as_str()) {
-                let task;
-                if metadata.icon.to_lowercase().ends_with("ico") {
-                    task = save_icon_to_png(handle, &metadata.icon, &id)?;
+                let icon_path;
+                let icon_index;
+
+                if !metadata.icon.is_empty() {
+                    icon_path = &metadata.icon;
+                    icon_index = metadata.icon_index;
                 } else {
-                    task = save_icon_to_png(handle, &metadata.path, &id)?;
-                }
+                    icon_path = &metadata.path;
+                    icon_index = 0;
+                };
+
+                let save_path = crate::domain::file::get_icon_path(handle, &id);
+                let task = if icon_path.to_lowercase().ends_with(".ico") {
+                    save_ico_to_png(icon_path, &save_path)?
+                } else {
+                    save_icon_with_index_to_png(icon_path, icon_index, &save_path)?
+                };
                 save_icon_tasks.push(task);
 
                 install_at = get_file_created_at_sync(&metadata.path);
